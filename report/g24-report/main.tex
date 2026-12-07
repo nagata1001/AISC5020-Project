@@ -1,0 +1,737 @@
+% AISC5020 Group 24 -- Temperature and Loss Weight in Knowledge Distillation
+% Compile: pdfLaTeX + BibTeX (Overleaf default).
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2.5cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb,amsthm,bm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{float}
+\usepackage[section]{placeins}
+\usepackage[font=small,labelfont=bf]{caption}
+\usepackage[round,authoryear]{natbib}   % author-year, APA-like
+\usepackage[colorlinks=true,allcolors=blue!50!black]{hyperref}
+
+% Visible placeholder for text only the group can write.
+\newcommand{\todo}[1]{{\color{red!70!black}\textbf{[#1]}}}
+
+% ---------- shared notation ----------
+\newcommand{\vt}{\bm{v}}                 % teacher logits
+\newcommand{\zs}{\bm{z}}                 % student logits
+\newcommand{\y}{\bm{y}}                  % one-hot label
+\newcommand{\pT}{\bm{p}^{(T)}}           % softened teacher distribution
+\newcommand{\qT}{\bm{q}^{(T)}}           % softened student distribution
+\newcommand{\qone}{\bm{q}^{(1)}}         % student distribution at T = 1
+\newcommand{\pstar}{p^{*}}               % true posterior (synthetic example)
+\newcommand{\KL}[2]{\mathrm{KL}\!\left(#1\,\middle\|\,#2\right)}
+\newcommand{\CE}[2]{\mathrm{CE}\!\left(#1,\,#2\right)}
+\newcommand{\softmax}{\operatorname{softmax}}
+\newcommand{\Var}{\operatorname{Var}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\one}{\bm{1}}
+
+\newtheorem{proposition}{Proposition}
+\newtheorem{corollary}{Corollary}
+\theoremstyle{remark}
+\newtheorem{remark}{Remark}
+
+\setlength{\parskip}{3pt}
+
+\title{Temperature and Loss Weight in Knowledge Distillation\\ for Image Classification}
+\author{ZENG Ziyan \and TIAN Juntao \and CAO Shuyu \and WANG Yubo\\[2pt]
+\small AISC5020 Mathematics \& Statistics for AI, Group 24\\
+\small The Chinese University of Hong Kong}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Knowledge distillation trains a student network on a teacher's softened outputs, controlled by a
+temperature $T$ and a weight $\alpha$. We ask what these two numbers do. We derive five properties of the
+distillation loss: the entropy of the soft labels increases with $T$ at rate $\Var(\vt)/T^{3}$; the
+gradient with respect to the student logits has a closed form, which at $T=1$ makes distillation exactly
+cross-entropy on a mixture of label and teacher; and with the $T^{2}$ factor the soft loss tends to logit
+matching and stays bounded for every $T$. We verify the gradient against finite differences and
+autograd (with a maximum relative finite-difference error of approximately $1.1\times10^{-6}$), then test three predictions on a synthetic problem with
+known class probabilities: all three hold. On Fashion-MNIST, thirty runs over three seeds show that
+the selected student ($T=1$, $\alpha=0.75$) matches the label-only student in accuracy
+($81.6\%$ vs.\ $81.7\%$) while lowering test NLL by $0.0085$ (95\% CI $[0.0055, 0.0115]$) and ECE from
+$3.0\%$ to $2.2\%$. Higher temperatures hurt; we explain why with the gradient analysis and the
+synthetic over-confident teacher.
+\end{abstract}
+
+% =====================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Knowledge distillation trains a small student network to reproduce the output distribution of a larger
+teacher rather than the one-hot labels alone \citep{hinton2015distilling}. The teacher's probabilities for
+the incorrect classes carry information about how classes resemble one another, and a student that sees
+this information often generalises better than one trained on labels only. Two scalars control the
+procedure. The temperature $T$ divides the logits before the softmax and so flattens both distributions;
+the weight $\alpha$ balances the soft, teacher-matching term against the usual cross-entropy with the
+labels. In practice both are tuned by grid search and reported as a single best setting, which says
+little about what either quantity does.
+
+This report asks what $T$ and $\alpha$ control, in terms that can be checked. Our starting point is that
+neither is an arbitrary knob. The temperature determines how much information the soft targets carry
+about the non-maximal classes, which we measure by their entropy, and it sets the scale and curvature of
+the gradient that the soft term sends to the student. The weight determines how far the student trusts
+the teacher relative to the labels, which matters whenever the two disagree or the labels are noisy.
+Each statement can be turned into a formula, and each formula into a prediction.
+
+We proceed in four steps. First, we derive five properties of the distillation loss, including its
+gradient, its high-temperature limit and a bound that holds for every $T$ (Section~\ref{sec:theory}).
+Second, we verify the gradient formula against central finite differences and automatic
+differentiation, as a test that passed before any model was trained (Section~\ref{sec:gradcheck}).
+Third, we study a synthetic classification problem in which the true
+class probabilities are known in closed form, so that the distance between a student and the truth can
+be measured directly (Section~\ref{sec:synthetic}). Only then do we turn to Fashion-MNIST
+\citep{xiao2017fashion}, where thirty training runs over three seeds illustrate the effect of
+temperature and weight on a real image task (Section~\ref{sec:fmnist}).
+
+Throughout, accuracy, negative log-likelihood (NLL) and expected calibration error (ECE) are reported
+together. The reason is practical: a teacher can be over-confident without changing which class it
+predicts, and a student that copies it then keeps its accuracy while its likelihood and calibration
+degrade. An evaluation based on accuracy alone would miss this, and Section~\ref{sec:synthetic} shows
+the effect directly.
+
+The main empirical finding is modest and, we argue, predictable: with a strong data set and a very
+small student, distillation at $T=1$ improves likelihood and calibration slightly without changing
+accuracy, while larger temperatures put more weight on matching the teacher's full logit vector than
+this student can afford.
+
+% =====================================================================
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Distillation and temperature.}
+\citet{hinton2015distilling} introduced the temperature-softened loss, the $T^{2}$ factor that keeps the
+soft-term gradient comparable across temperatures, and the observation that at high temperature
+distillation reduces to matching logits. \citet{kim2021comparing} made the two limits explicit, logit
+matching as $T\to\infty$ and label matching as $T\to0$, and compared the KL loss with a mean squared
+error on logits. \citet{zhao2022decoupled} split the loss into a target-class part and a non-target-class
+part, which gives another view of what the soft targets contribute.
+
+\paragraph{Distillation and label smoothing.}
+Label smoothing replaces the one-hot target by a mixture with the uniform distribution.
+\citet{muller2019label} showed that it improves calibration but that teachers trained with it distil
+less well. \citet{yuan2020revisiting} interpreted distillation as a learned form of label smoothing, and
+\citet{tang2020understanding} separated its effect into a label-smoothing component, class-relationship
+information and a per-example rescaling of gradients. Our Corollary~\ref{cor:mix} states the exact
+relation at $T=1$, and label smoothing is one of our baselines.
+
+\paragraph{Why and when distillation helps.}
+\citet{menon2020distillation} treated the teacher as an estimator of the Bayes class probabilities and
+argued that training on such probabilities lowers the variance of the student's objective; our synthetic
+example follows their design. \citet{zhou2021rethinking} analysed soft labels through a bias--variance
+decomposition, and \citet{phuong2019towards} gave guarantees for linear models. On the negative side,
+\citet{cho2019efficacy} found that a more accurate teacher is not always a better one, and
+\citet{stanton2021does} found that students often fail to match their teachers and that closer
+agreement does not always improve generalisation.
+
+\paragraph{Calibration.}
+\citet{guo2017calibration} showed that modern networks are often poorly calibrated and popularised ECE
+and reliability diagrams. Their temperature scaling is a post-hoc correction applied after training and
+is unrelated to the distillation temperature studied here. \citet{nixon2019measuring} showed that ECE
+depends on the binning scheme, a limitation we return to in Section~\ref{sec:discussion}.
+
+Relative to this literature, our study is small; its emphasis is on checking each formula, and on a
+problem with known probabilities, before interpreting the image experiments.
+
+% =====================================================================
+\section{Method}
+\label{sec:method}
+
+\subsection{Setup and notation}
+Let $\vt\in\mathbb{R}^{K}$ and $\zs\in\mathbb{R}^{K}$ denote teacher and student logits for one input,
+$\y$ the one-hot label, $\pT=\softmax(\vt/T)$ and $\qT=\softmax(\zs/T)$. For a distribution $\bm{p}$,
+$H(\bm{p})=-\sum_i p_i\log p_i$, $\CE{\bm{p}}{\bm{q}}=-\sum_i p_i\log q_i$ and
+$\KL{\bm{p}}{\bm{q}}=\sum_i p_i\log(p_i/q_i)$. The per-example distillation loss is
+\begin{equation}
+\mathcal{L} \;=\; (1-\alpha)\,\CE{\y}{\qone} \;+\; \alpha\,T^{2}\,\KL{\pT}{\qT},
+\label{eq:loss}
+\end{equation}
+and the training objective is its average over a mini-batch. Four conventions matter, because
+published implementations differ on each, and we checked all four against the code:
+(i)~$\alpha$ multiplies the \emph{soft} term, so $\alpha=0$ is ordinary training;
+(ii)~the KL divergence is teacher-first, summed over classes and averaged over the batch
+(\texttt{F.kl\_div(log\_q, p, reduction="batchmean")});
+(iii)~the teacher's logits are detached and receive no gradient;
+(iv)~label smoothing uses the PyTorch convention, target $(1-\varepsilon)\y+\varepsilon\one/K$.
+The ablation ``no $T^{2}$'' drops the factor $T^{2}$ in \eqref{eq:loss} but keeps $T$ inside both
+softmax functions.
+
+\subsection{Metrics}
+Accuracy is top-1 accuracy. NLL is the mean of $-\log q^{(1)}_{y}$ over the evaluation set. ECE uses 15
+equal-width confidence bins with boundaries $(\ell,u]$ and is computed once on the complete set of
+predictions \citep{guo2017calibration}; we show reliability diagrams with the same bins. In the
+synthetic example we also report $\E_{\bm{x}}\KL{\pstar(\cdot\mid\bm{x})}{q(\cdot\mid\bm{x})}$, the
+expected divergence of the student from the true posterior, which is available only there.
+
+% =====================================================================
+\section{Theory}
+\label{sec:theory}
+
+This section states five results and proves the first three; the proofs of Propositions~\ref{prop:p4}
+and \ref{prop:p5} are in Appendix~\ref{app:proofs}. Write $A(\bm{u})=\log\sum_i e^{u_i}$ for the
+log-sum-exp function. Its gradient is $\nabla A(\bm{u})=\softmax(\bm{u})$ and its Hessian is
+$\nabla^{2}A(\bm{u})=\operatorname{diag}(\bm{r})-\bm{r}\bm{r}^{\top}$ with $\bm{r}=\softmax(\bm{u})$
+\citep{gao2017softmax}. We checked every statement numerically on random logits; the checks are
+reported at the end of the section.
+
+\begin{proposition}[Cross-entropy decomposition]\label{prop:p1}
+For distributions $\bm{p},\bm{q}$ on $K$ classes, $\CE{\bm{p}}{\bm{q}}=H(\bm{p})+\KL{\bm{p}}{\bm{q}}$.
+Hence, for a fixed teacher, minimising $\KL{\pT}{\qT}$ over $\zs$ is equivalent to minimising
+$\CE{\pT}{\qT}$.
+\end{proposition}
+\begin{proof}
+$-\sum_i p_i\log q_i=-\sum_i p_i\log p_i+\sum_i p_i\log(p_i/q_i)$. The entropy $H(\pT)$ does not
+depend on $\zs$.
+\end{proof}
+
+\begin{proposition}[Soft-label entropy increases with temperature]\label{prop:p2}
+\[
+\frac{\mathrm{d}}{\mathrm{d}T}\,H\big(\pT\big)\;=\;\frac{\Var_{\pT}(\vt)}{T^{3}}\;\ge\;0,
+\]
+where $\Var_{\pT}(\vt)=\sum_i p^{(T)}_i v_i^{2}-\big(\sum_i p^{(T)}_i v_i\big)^{2}$. Equality holds only
+when all logits are equal. As $T\to0$, $\pT$ tends to the uniform distribution over the arg-max set
+(a one-hot vector when the maximum is unique); as $T\to\infty$, $\pT\to\one/K$ and $H\to\log K$.
+\end{proposition}
+\begin{proof}
+Put $\beta=1/T$ and $Z(\beta)=\sum_i e^{\beta v_i}$, so $p_i=e^{\beta v_i}/Z$ and
+$H=\log Z(\beta)-\beta\,\E_{p}[v]$. Since $\frac{\mathrm{d}}{\mathrm{d}\beta}\log Z=\E_p[v]$ and
+$\frac{\mathrm{d}}{\mathrm{d}\beta}\E_p[v]=\Var_p(v)$, we get
+$\frac{\mathrm{d}H}{\mathrm{d}\beta}=\E_p[v]-\E_p[v]-\beta\Var_p(v)=-\beta\Var_p(v)$. With
+$\mathrm{d}\beta/\mathrm{d}T=-1/T^{2}$, $\frac{\mathrm{d}H}{\mathrm{d}T}=\beta\Var_p(v)/T^{2}=\Var_p(v)/T^{3}$.
+The variance is zero only if $p$ puts all its mass on one logit value, which for $0<T<\infty$ means all
+$v_i$ are equal. The limits follow from $e^{v_i/T}/e^{v_{\max}/T}\to\bm{1}[v_i=v_{\max}]$ as $T\to0$ and
+$e^{v_i/T}\to1$ as $T\to\infty$.
+\end{proof}
+
+So $T$ is a dial for how much of the teacher's ranking of the non-maximal classes reaches the student.
+On the Fashion-MNIST teacher (test images, seed 0) the mean entropy is $0.26$ nats at $T=1$, $0.66$ at
+$T=2$, $1.40$ at $T=4$ and $1.99$ at $T=8$, against $\log 10=2.30$ for the uniform distribution
+(Figure~\ref{fig:diag}, left).
+
+\begin{proposition}[Gradient]\label{prop:p3}
+The gradient of \eqref{eq:loss} with respect to the student logits is
+\[
+\frac{\partial\mathcal{L}}{\partial\zs}\;=\;(1-\alpha)\big(\qone-\y\big)\;+\;\alpha\,T\,\big(\qT-\pT\big).
+\]
+Without the factor $T^{2}$ the soft part becomes $(\alpha/T)(\qT-\pT)$, i.e.\ it is $1/T^{2}$ times
+smaller. For a batch of size $B$ both are divided by $B$.
+\end{proposition}
+\begin{proof}
+$\CE{\y}{\softmax(\zs)}=A(\zs)-\langle\y,\zs\rangle$, whose gradient is $\softmax(\zs)-\y$. By
+Proposition~\ref{prop:p1}, $\KL{\pT}{\qT}=A(\zs/T)-\langle\pT,\zs/T\rangle-H(\pT)$, whose gradient in
+$\zs$ is $(\qT-\pT)/T$ by the chain rule. Multiplying by $\alpha T^{2}$ gives the second term.
+\end{proof}
+
+\begin{corollary}[Distillation at $T=1$ is cross-entropy on mixed labels]\label{cor:mix}
+At $T=1$,
+$\;\mathcal{L}=\CE{(1-\alpha)\y+\alpha\bm{p}^{(1)}}{\qone}-\alpha H(\bm{p}^{(1)})$.
+The last term does not depend on $\zs$. Label smoothing with parameter $\varepsilon$ is the special case
+of a uniform teacher, $\bm{p}^{(1)}=\one/K$, with $\alpha=\varepsilon$.
+\end{corollary}
+\begin{proof}
+Expand both sides with Proposition~\ref{prop:p1} and use linearity of $\CE{\cdot}{\bm{q}}$ in its first
+argument.
+\end{proof}
+
+The corollary makes the label-smoothing baseline a ``distillation'' from a teacher that knows nothing;
+the difference between the two is exactly the information in $\bm{p}^{(1)}$. It also shows that at
+$T=1$ the weight $\alpha$ is simply the mixing proportion of the target.
+
+\begin{proposition}[High-temperature limit]\label{prop:p4}
+Let $\tilde{\vt}=\vt-\bar v\one$ and $\tilde{\zs}=\zs-\bar z\one$ be the centred logits, and
+$M=\max(\|\vt\|_\infty,\|\zs\|_\infty)$. For fixed $\vt,\zs$ and $T\ge M$,
+\[
+T^{2}\,\KL{\pT}{\qT}=\frac{\|\tilde{\zs}-\tilde{\vt}\|_2^{2}}{2K}+O\!\Big(\frac{M^{3}}{T}\Big),
+\qquad
+T\big(\qT-\pT\big)=\frac{\tilde{\zs}-\tilde{\vt}}{K}+O\!\Big(\frac{M^{2}}{T}\Big),
+\]
+with constants depending only on $K$. The approximation is accurate when the logit ranges are small
+compared with $T$. Without the $T^{2}$ factor the soft gradient is
+$(\tilde{\zs}-\tilde{\vt})/(KT^{2})+O(M^{2}/T^{3})$ and vanishes like $1/T^{2}$. The Hessian of
+$T^{2}\KL{\pT}{\qT}$ in $\zs$ is $\operatorname{diag}(\qT)-\qT{\qT}^{\top}$, which tends to
+$(I-\one\one^{\top}/K)/K$ as $T\to\infty$.
+\end{proposition}
+
+At high temperature the student is therefore asked to match the teacher's \emph{entire} centred logit
+vector, with equal weight on every class, including classes the teacher considers very unlikely
+\citep{hinton2015distilling,kim2021comparing}. The Hessian approaches the uniform-class covariance matrix as $T\to\infty$.
+In our Fashion-MNIST diagnostic, the mean soft-gradient norm increases across the tested temperatures; this is an empirical
+result for those logits and temperatures. We discuss this finite-range observation in Section~\ref{sec:discussion}.
+
+\begin{proposition}[A bound for every temperature]\label{prop:p5}
+For all $T>0$, with $\bm{d}=\zs-\vt$,
+\[
+T^{2}\,\KL{\pT}{\qT}\;\le\;\frac{\big(\max_i d_i-\min_i d_i\big)^{2}}{8}.
+\]
+\end{proposition}
+
+With the $T^{2}$ factor the soft loss is therefore bounded by a quantity that does not depend on $T$,
+so the factor is a normalisation rather than an amplification: it keeps the soft term on the scale of
+the logit differences for all $T$, consistent with the limit in Proposition~\ref{prop:p4}.
+
+\paragraph{Numerical checks.} On random logits ($K=10$): Proposition~\ref{prop:p2} matched finite
+differences to $1.7\times10^{-8}$ (relative); Corollary~\ref{cor:mix} held to $2\times10^{-16}$; in
+Proposition~\ref{prop:p4}, $T$ times the gap to the limit stayed between $0.2$ and $0.9$ for
+$T=1,\dots,256$, as an $O(1/T)$ remainder should; and in 20{,}000 draws the left side of
+Proposition~\ref{prop:p5} never exceeded $0.68$ times the right side.
+
+% =====================================================================
+\section{Gradient Check}
+\label{sec:gradcheck}
+
+Before training, we compared three computations of $\partial\mathcal{L}/\partial\zs$ in float64: the
+closed form of Proposition~\ref{prop:p3}, PyTorch autograd \citep{paszke2019pytorch} applied to the
+loss implementation used for training, and central finite differences with step $10^{-5}$. The cases
+were one hand-checked three-class example and a grid of random logits with $K=10$, batch size 4,
+$T\in\{1,2,4,8\}$ and $\alpha\in\{0.25,0.5,0.75\}$, both with and without the $T^{2}$ factor
+(25 cases in all).
+
+In the three-class example ($\zs=(0.2,-0.4,1.1)$, $\vt=(1.2,0.3,-0.7)$, label 3, $T=2$,
+$\alpha=0.5$) the hard part $(0.125,0.068,-0.193)$ and the soft part $(-0.192,-0.091,0.283)$ nearly
+cancel, because the teacher prefers class 1; the total $(-0.067,-0.023,0.090)$ sums to zero, as every
+softmax gradient must.
+
+\begin{table}[H]
+\centering\small
+\caption{Gradient check: maximum errors of autograd and of central differences against the closed form
+of Proposition~\ref{prop:p3}. Relative errors use $\max(|a|,|b|)$ in the denominator.}
+\label{tab:gradcheck}
+\begin{tabular}{lrcccc}
+\toprule
+& & \multicolumn{2}{c}{Autograd} & \multicolumn{2}{c}{Finite difference} \\
+\cmidrule(lr){3-4}\cmidrule(lr){5-6}
+Cases & $n$ & abs.\ error & rel.\ error & abs.\ error & rel.\ error \\
+\midrule
+3-class example            & 1  & $1.2\times10^{-16}$ & $4.3\times10^{-15}$ & $3.7\times10^{-11}$ & $5.4\times10^{-10}$ \\
+Random $K=10$, with $T^{2}$  & 12 & $6.2\times10^{-17}$ & $1.3\times10^{-13}$ & $3.2\times10^{-10}$ & $1.0\times10^{-6}$ \\
+Random $K=10$, no $T^{2}$    & 12 & $2.8\times10^{-17}$ & $3.0\times10^{-14}$ & $3.3\times10^{-11}$ & $7.2\times10^{-8}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+All 25 cases passed (Table~\ref{tab:gradcheck}). Autograd agrees with the formula to rounding error;
+finite differences agree to the accuracy expected of a step of $10^{-5}$ (the largest relative error,
+$10^{-6}$, occurs on a component whose value is close to zero). The check confirms three details that
+are easy to get wrong: the KL is taken teacher-first (the formula holds only in that direction); the
+loss is summed over classes and averaged over the batch, because the formula divided by $B$ matches;
+and the no-$T^{2}$ cases pass with the coefficient $\alpha/T$, so dropping the factor shrinks the soft
+gradient by exactly $1/T^{2}$. In every case the teacher logits received no gradient.
+
+% =====================================================================
+\section{Synthetic Example with Known Probabilities}
+\label{sec:synthetic}
+
+On real images the true class probabilities are unknown, so a student can only be compared with labels
+or with its teacher. We therefore first study a problem in which the truth is available, following the
+design of \citet{menon2020distillation}.
+
+\paragraph{Data.}
+There are $K=3$ classes in two dimensions with priors $\bm{\pi}=(0.5,0.3,0.2)$ and class-conditional
+densities $\mathcal{N}(\bm{\mu}_k,I)$, where the means lie on a circle of radius $1.4$ at angles
+$90^\circ$, $210^\circ$ and $330^\circ$. Bayes' rule gives a posterior that is a softmax of a linear
+function of $\bm{x}$,
+\begin{equation}
+\pstar(y=k\mid \bm{x}) \;=\; \softmax\!\big(\bm{W}^{*}\bm{x}+\bm{b}^{*}\big)_k,
+\qquad
+\bm{w}^{*}_k=\bm{\mu}_k,\quad
+b^{*}_k=-\tfrac12\,\|\bm{\mu}_k\|^{2}+\log\pi_k .
+\label{eq:posterior}
+\end{equation}
+The classes overlap: the Bayes accuracy $\E_{\bm{x}}\max_k\pstar(k\mid\bm{x})$ is $82.6\%$ and the
+Bayes NLL is $0.433$ on our test set.
+
+\paragraph{Student, teachers and design.}
+The student is a softmax regression $q(\cdot\mid\bm{x})=\softmax(\bm{W}\bm{x}+\bm{b})$; the model
+is well specified and $\pstar$ is attainable. The \emph{oracle} teacher outputs the true
+logits $\bm{W}^{*}\bm{x}+\bm{b}^{*}$. The \emph{over-confident} teacher outputs twice the true logits: it
+predicts the same class as the oracle everywhere but is too sure (its own NLL is $0.539$ and its ECE
+$8.6\%$). We minimise the average of \eqref{eq:loss} over $n$ training points plus a ridge penalty
+$10^{-5}\|\bm{W}\|^{2}$ with L-BFGS, supplying the gradient of Proposition~\ref{prop:p3} (checked against
+finite differences to $4\times10^{-7}$). We vary $n\in\{30,100,1000\}$, $\alpha\in\{0,0.5,1\}$ and
+$T\in\{1,4\}$, repeat each cell 50 times with fresh training samples, and evaluate on a fixed test set
+of 50{,}000 points.
+
+\paragraph{Predictions.}
+Section~\ref{sec:theory} leads to three predictions.
+\begin{enumerate}[label=(\alph*),leftmargin=*,itemsep=1pt,topsep=3pt]
+  \item \emph{Oracle teacher.} For every $T$ and $\alpha$ the population minimiser of \eqref{eq:loss}
+        is $\pstar$: the expected cross-entropy with labels drawn from $\pstar$ is minimised at
+        $\pstar$ (Proposition~\ref{prop:p1}), and the soft term is zero exactly when the student's
+        logits equal the teacher's up to a constant. With $\alpha=1$ the targets contain no sampling
+        noise, so the student should recover $\pstar$ even from few samples.
+  \item \emph{Hard labels.} With $\alpha=0$ the student is the ridge-regularized maximum-likelihood estimate; its
+        divergence from $\pstar$ should fall as $n$ grows, and at fixed $n$ a smaller $\alpha$ admits
+        more label noise.
+  \item \emph{Over-confident teacher.} Doubling the logits leaves every arg-max unchanged, so a student
+        that matches this teacher keeps its accuracy while its NLL, ECE and divergence from $\pstar$
+        become clearly worse.
+\end{enumerate}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/synthetic_results.pdf}
+\caption{Synthetic example, means over 50 repetitions. Left and middle: expected KL divergence of the
+student from the true posterior (log scale) as the training set grows, for the oracle and the
+over-confident teacher. Right: test NLL and accuracy at $n=1000$, $T=1$.}
+\label{fig:synthetic}
+\end{figure}
+
+
+
+\paragraph{Results.}
+All three predictions hold (Figure~\ref{fig:synthetic}; all numbers are in
+Table~\ref{tab:synthetic}, Appendix~\ref{app:extra}).
+(a)~With the oracle teacher and $\alpha=1$ the student recovers $\pstar$ already at $n=30$: the
+divergence is below $10^{-7}$, the remainder being the effect of the ridge penalty. With $\alpha=0.5$
+the divergence is between the two extremes at every $n$.
+(b)~With labels only, the divergence falls from $0.85$ at $n=30$ to $0.003$ at $n=1000$, and at each $n$
+it is ordered $\alpha=0>0.5>1$. At $n=30$ the label-only fit is unstable because small samples are
+often close to separable: the median divergence is $0.29$ against a mean of $0.85$, and the mean
+depends on the ridge strength. The soft targets remove this instability entirely.
+(c)~At $n=1000$, the student trained only on the over-confident teacher ($\alpha=1$, $T=1$) has
+$82.80\%$ test accuracy, close to the estimated Bayes accuracy of $82.6\%$. Its NLL is $0.538$ against
+$0.433$ and its ECE is $8.6\%$ against $0.4\%$: an evaluation by accuracy alone would rank it as perfect.
+
+Two further observations anticipate the image results. First, with the oracle teacher at
+$\alpha=0.5$, $T=4$ beats $T=1$ at every $n$ (e.g.\ $0.0071$ vs.\ $0.0336$ at $n=30$). With the
+over-confident teacher, the effect depends on sample size. At $n=30$, $T=4$ lowers the divergence
+from $0.147$ to $0.105$. At $n=100$ and $n=1000$, it raises the divergence from $0.0319$ to $0.0957$
+and from $0.0138$ to $0.0948$, respectively. Second, the benefit of a good
+teacher shrinks as $n$ grows: at $n=1000$ the label-only student is already within $0.003$ nats of
+the truth. Both are consistent with the variance-reduction view of \citet{menon2020distillation}.
+
+% =====================================================================
+\section{Fashion-MNIST Experiments}
+\label{sec:fmnist}
+
+\subsection{Protocol}
+Fashion-MNIST has 60{,}000 training and 10{,}000 test images of size $28\times28$ in ten classes
+\citep{xiao2017fashion}. We split the official training set, stratified by class, into 54{,}000
+training and 6{,}000 validation images (600 per class, fixed split seed), normalise with statistics of
+the training subset only, and use no data augmentation. The teacher is a three-layer CNN with a
+two-layer classifier (110{,}474 parameters); the student is a two-layer CNN with a linear classifier
+(5{,}130 parameters, $4.6\%$ of the teacher). Every model is trained for 20 epochs with Adam
+\citep{kingma2015adam} (learning rate $10^{-3}$, batch size 128), and the checkpoint with the lowest
+validation NLL is kept. Seeds 0, 1, 2 control initialisation and data order; students with the same
+seed share both and are distilled from the teacher of that seed, whose training-set logits are
+computed once and cached.
+
+The 30 runs are: teacher, label-only student and label smoothing ($\varepsilon=0.1$), three seeds
+each; distillation with $T\in\{1,2,4,8\}$ at $\alpha=0.5$ with $T^{2}$ (12 runs); the no-$T^{2}$
+ablation at $T=4$, $\alpha=0.5$ (3 runs); and $\alpha\in\{0.25,0.75\}$ at the selected temperature
+(6 runs). Selection used only the mean validation NLL over seeds: $T^{*}=1$ (validation NLL $0.4759$,
+against $0.4890$, $0.5135$ and $0.5189$ for $T=2,4,8$), then $\alpha^{*}=0.75$ ($0.4747$, against
+$0.4759$ for $\alpha=0.5$ and $0.4761$ for $\alpha=0.25$). The three values of $\alpha$ differ by less
+than the spread across seeds, so this second choice is essentially a tie. Only after both choices were
+fixed were the 30 checkpoints evaluated, once, on the official test set. Before evaluating we
+recomputed each model's validation logits and confirmed that they matched the logits saved during
+training (largest difference $2.3\times10^{-5}$).
+
+\subsection{Results}
+
+\begin{table}[htbp]
+\centering\small
+\caption{Fashion-MNIST test results, mean $\pm$ standard deviation over three seeds. The first column is
+the validation NLL used for selection. $\Delta$ columns are paired differences from the label-only
+student with the same seed, in percentage points for accuracy (negative $\Delta$NLL is better).}
+\label{tab:main}
+\setlength{\tabcolsep}{3.4pt}
+\begin{tabular}{lcccccc}
+\toprule
+Model & Val.\ NLL & Accuracy (\%) & NLL & ECE (\%) & $\Delta$Acc & $\Delta$NLL \\
+\midrule
+Teacher                              & 0.236 & $90.05\pm0.29$ & $0.275\pm0.007$ & $0.82\pm0.14$ & -- & -- \\
+Student, labels only                 & 0.486 & $81.74\pm0.81$ & $0.531\pm0.016$ & $3.03\pm0.08$ & -- & -- \\
+Label smoothing, $\varepsilon=0.1$   & 0.579 & $81.61\pm0.14$ & $0.610\pm0.013$ & $12.55\pm1.08$ & $-0.13$ & $+0.079$ \\
+\midrule
+KD $T=1$, $\alpha=0.5$               & 0.476 & $81.75\pm0.46$ & $0.523\pm0.010$ & $2.64\pm0.42$ & $+0.01$ & $-0.008$ \\
+KD $T=2$, $\alpha=0.5$               & 0.489 & $81.08\pm1.24$ & $0.536\pm0.037$ & $2.09\pm0.54$ & $-0.66$ & $+0.005$ \\
+KD $T=4$, $\alpha=0.5$               & 0.513 & $80.35\pm0.58$ & $0.555\pm0.015$ & $3.03\pm0.17$ & $-1.39$ & $+0.024$ \\
+KD $T=8$, $\alpha=0.5$               & 0.519 & $79.59\pm0.88$ & $0.560\pm0.012$ & $2.78\pm0.50$ & $-2.15$ & $+0.028$ \\
+KD $T=4$, $\alpha=0.5$, no $T^{2}$   & 0.488 & $81.40\pm0.86$ & $0.530\pm0.024$ & $1.52\pm0.28$ & $-0.34$ & $-0.001$ \\
+\midrule
+KD $T=1$, $\alpha=0.25$              & 0.476 & $81.83\pm0.56$ & $0.524\pm0.014$ & $2.72\pm0.35$ & $+0.09$ & $-0.007$ \\
+KD $T=1$, $\alpha=0.75$ (selected)   & 0.475 & $81.62\pm0.12$ & $0.523\pm0.005$ & $2.20\pm0.55$ & $-0.12$ & $-0.009$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/fmnist_metrics_vs_T.pdf}
+\caption{Test metrics against temperature at $\alpha=0.5$ with $T^{2}$ (blue; dots are means, vertical
+lines the range over three seeds), the no-$T^{2}$ ablation at $T=4$ (orange) and the label-only
+student (dashed).}
+\label{fig:vsT}
+\end{figure}
+
+\paragraph{The teacher is much stronger than the student.} The teacher's test accuracy is $90.1\%$
+against $81.7\%$ for the label-only student (Table~\ref{tab:main}), and its NLL is about half. The
+precondition for distillation is met; the student is small enough that it cannot simply copy the
+teacher.
+
+\paragraph{The selected student improves likelihood and calibration, not accuracy.} Compared with the
+label-only student of the same seed, the selected configuration ($T=1$, $\alpha=0.75$) lowers test NLL
+by $0.0085$ on average, and in each seed ($-0.003$, $-0.002$, $-0.021$). Resampling the 10{,}000 test
+images (seed-averaged per-image differences, 10{,}000 bootstrap draws) gives a 95\% interval of
+$[-0.0115,-0.0055]$ for the NLL difference and $[-0.39,+0.13]$ percentage points for the accuracy
+difference. ECE falls from $3.0\%$ to $2.2\%$. The gain is real but small, and it is no larger than
+for $\alpha=0.25$ or $0.5$ at the same temperature.
+
+\paragraph{Higher temperatures hurt.} With $\alpha=0.5$ and the $T^{2}$ factor, test accuracy falls
+monotonically from $81.75\%$ at $T=1$ to $79.59\%$ at $T=8$, and NLL rises from $0.523$ to $0.560$
+(Figure~\ref{fig:vsT}). From $T=2$ upward the distilled students are worse than the label-only student
+in NLL, and from $T=4$ by more than one percentage point in accuracy. ECE has no clear trend.
+
+\paragraph{Removing $T^{2}$ helps at $T=4$, for a reason the theory predicts.} At $T=4$ the no-$T^{2}$
+student beats the $T^{2}$ student by $1.05$ points in accuracy (95\% interval $[0.73,1.37]$) and by
+$0.025$ in NLL ($[0.018,0.031]$), and has the lowest ECE of all students ($1.5\%$). This is not
+evidence that the $T^{2}$ factor is wrong. By Proposition~\ref{prop:p3}, dropping it divides the soft
+gradient by $T^{2}=16$: on test images the mean soft-gradient norm at $T=4$ is $0.804$ with the factor
+and $0.050$ without, against $0.230$ for either at $T=1$ (Figure~\ref{fig:diag}, right). The ablation
+is therefore a student trained mostly on labels with a weak pull towards the teacher, and its result
+says that, for this pair of networks, a weak pull is better than a strong one at $T=4$.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/fmnist_temperature_diagnostics.pdf}
+\caption{Left: mean entropy of the teacher's softened outputs on the test set (Proposition~\ref{prop:p2}).
+Right: mean per-image norm of the soft-term gradient with and without $T^{2}$, evaluated at the
+label-only student's logits; the dashed line is the large-$T$ limit of Proposition~\ref{prop:p4}.
+Teacher and student of seed 0.}
+\label{fig:diag}
+\end{figure}
+
+\paragraph{Label smoothing makes this student under-confident.} With $\varepsilon=0.1$ the NLL rises by
+$0.079$ ($[0.071,0.086]$) and the ECE to $12.6\%$, with no gain in accuracy. The reliability diagram
+(Figure~\ref{fig:reliability}, Appendix~\ref{app:extra}) shows bars above the diagonal across the whole range: the student is
+right more often than it claims. By Corollary~\ref{cor:mix}, label smoothing is distillation from a
+uniform teacher, and for a student that was already reasonably calibrated ($3.0\%$) that pull is in the
+wrong direction \citep{muller2019label}. The distilled student, in contrast, is pulled towards the
+teacher, which is itself well calibrated ($0.8\%$).
+
+
+
+\paragraph{Where distillation helps and where it copies mistakes.} Table~\ref{tab:groups}
+(Appendix~\ref{app:extra}) splits the
+test images by whether the teacher of the same seed is right and whether its top probability is at
+least $0.9$. On the $71.6\%$ of images where the teacher is right and confident, distillation raises
+accuracy from $95.0\%$ to $95.4\%$ and lowers NLL from $0.216$ to $0.197$; this is where the gain comes
+from. On the $1.1\%$ of images where the teacher is confidently wrong, the distilled student agrees with
+the teacher more often ($84.0\%$ against $76.6\%$) and is right less often ($7.3\%$ against
+$12.2\%$). Overall top-1 agreement with the teacher rises only from $84.6\%$ to $85.2\%$: as
+\citet{stanton2021does} observed, the student does not become a copy of its teacher.
+
+
+
+% =====================================================================
+\section{Discussion and Limitations}
+\label{sec:discussion}
+
+\paragraph{Where theory and experiment agree.} The formula-level results hold wherever they can be
+checked: the gradient, the entropy curve and the $1/T^{2}$ effect of dropping the factor. The synthetic
+example confirms that soft labels from a good teacher reduce the variance of a well-specified student,
+and that an over-confident teacher damages likelihood and calibration while leaving accuracy untouched.
+
+\paragraph{Where they appear to disagree, and why.} With the oracle teacher, a higher temperature
+helped; on Fashion-MNIST it hurt. We think three facts explain the difference. First, the image
+teacher is not an oracle: at $90\%$ accuracy it is wrong on one image in ten.
+Second, for the logits used in Figure~\ref{fig:diag}, the mean soft-gradient norm with $T^{2}$ rises from
+0.23 at $T=1$ to 0.90 at $T=8$. This shows that, in the tested range, the numerical value of $\alpha$
+alone does not fix the soft-term gradient magnitude. The Hessian tends to $(I-\one\one^{\top}/K)/K$ as
+$T\to\infty$ (Proposition~\ref{prop:p4}). Third, at high temperature the target becomes the teacher's full centred logit vector,
+with equal weight on the very unlikely classes. A student with $4.6\%$ of the teacher's parameters is
+far from well specified and spends capacity on that matching; this is consistent with the capacity-gap
+findings of \citet{cho2019efficacy}. The weak effect of $\alpha$ at $T=1$ also has a simple reading: with
+54{,}000 training images the label-only student is already in the large-$n$ regime where, in the
+synthetic example, a good teacher had little left to add.
+
+\paragraph{Limitations.} We used one data set and one teacher--student pair, so the size of the effects
+should not be generalised. Three seeds give only a rough estimate of training variability; our
+intervals resample test images and treat the trained models as fixed. Temperature and weight were chosen
+by a coordinate search ($T$ at $\alpha=0.5$, then $\alpha$ at $T^{*}$), not a full grid, and the
+interaction described above means a different $\alpha$ could change the best $T$. Every model used the
+same 20-epoch schedule and learning rate without per-configuration tuning. We report all ten
+configurations on the test set; the selection itself used validation data only, but the other test
+numbers are descriptive. ECE depends on the binning \citep{nixon2019measuring}. Finally, the synthetic
+example is linear and well specified, and its small-sample label-only results depend on the ridge
+strength.
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+The temperature controls how much of the teacher's ranking of the wrong classes the student sees
+(Proposition~\ref{prop:p2}), and with the $T^{2}$ factor it also controls how hard the student is pulled
+towards the teacher's full logit vector (Propositions~\ref{prop:p3}--\ref{prop:p5}). The weight $\alpha$
+sets the mixture of labels and teacher, exactly so at $T=1$ (Corollary~\ref{cor:mix}). On a problem with
+known probabilities, distilling from a good teacher removed the label noise and recovered the truth from
+30 samples, while an over-confident teacher kept accuracy and spoiled likelihood and calibration. On
+Fashion-MNIST, with a strong data set and a very small student, the best setting was $T=1$, which
+improved NLL by $0.0085$ and ECE from $3.0\%$ to $2.2\%$ without changing accuracy; higher temperatures
+made the student worse. Before tuning $T$ and $\alpha$ for a new problem, we would ask two questions
+that this analysis makes concrete: how good the teacher's probabilities are, and whether the student can
+afford to match them.
+
+% =====================================================================
+\section*{AI Use Disclosure}
+We used OpenAI Codex to plan the project, search the literature, and study knowledge distillation theory. We also used it to debug experimental code, run experiments, and check numerical results. During final review, it helped us check the report against the results and edit the LaTeX source.
+
+Representative prompts, paraphrased from the tasks, included:
+\begin{itemize}[nosep,leftmargin=*]
+  \item Explain the temperature effects in knowledge distillation and help me understand the gradient derivation.
+  \item Help debug the experiment code and check the evaluation procedure against the project protocol.
+  \item Help integrate the experiment results, figures, and equations into the \LaTeX{} report.
+\end{itemize}
+Group members set the study protocol, reviewed the mathematical and experimental outputs, and made the final
+decisions about code and report content. They are responsible for the submitted derivations, results,
+interpretation, and final manuscript.
+
+\bibliographystyle{apalike}
+\bibliography{refs}
+
+\appendix
+\section{Proofs of Propositions~\ref{prop:p4} and \ref{prop:p5}} \label{app:proofs}
+
+\paragraph{KL as a Bregman divergence.} Write $\bm{a}=\vt/T$, $\bm{c}=\zs/T$ and $\bm{h}=\bm{c}-\bm{a}=\bm{d}/T$.
+By Proposition~\ref{prop:p1} and $\log q^{(T)}_i=c_i-A(\bm{c})$,
+\[
+\KL{\pT}{\qT}=\sum_i p^{(T)}_i\big(a_i-A(\bm{a})-c_i+A(\bm{c})\big)
+=A(\bm{c})-A(\bm{a})-\langle\nabla A(\bm{a}),\bm{h}\rangle,
+\]
+the Bregman divergence of $A$ between $\bm{c}$ and $\bm{a}$. Taylor's theorem with integral remainder
+gives
+\begin{equation}
+\KL{\pT}{\qT}=\int_0^1(1-s)\,\bm{h}^{\top}\nabla^{2}A(\bm{a}+s\bm{h})\,\bm{h}\,\mathrm{d}s.
+\label{eq:bregman}
+\end{equation}
+For $\bm{r}=\softmax(\bm{u})$, $\bm{h}^{\top}\nabla^{2}A(\bm{u})\bm{h}=\sum_i r_ih_i^{2}-(\sum_i r_ih_i)^{2}
+=\Var_{\bm{r}}(\bm{h})$, the variance of the entries of $\bm{h}$ under $\bm{r}$.
+
+\paragraph{Proof of Proposition~\ref{prop:p5}.} By Popoviciu's inequality the variance of a random
+variable with values in $[m,M']$ is at most $(M'-m)^{2}/4$, so $\Var_{\bm{r}}(\bm{h})\le
+(\max_ih_i-\min_ih_i)^{2}/4$ for every $\bm{r}$. Since $\int_0^1(1-s)\,\mathrm{d}s=\tfrac12$,
+\eqref{eq:bregman} gives $\KL{\pT}{\qT}\le(\max_ih_i-\min_ih_i)^{2}/8=(\max_id_i-\min_id_i)^{2}/(8T^{2})$.
+Multiplying by $T^{2}$ proves the claim. \qed
+
+\paragraph{Proof of Proposition~\ref{prop:p4}.} Let $S=\nabla^{2}A(\bm{0})=(I-\one\one^{\top}/K)/K$,
+since $\softmax(\bm{0})=\one/K$. The third derivatives of $A$ are bounded by a constant $c_K$ (they are
+polynomials in the entries of $\bm{r}\in[0,1]^{K}$), so $\nabla^{2}A$ is Lipschitz:
+$\|\nabla^{2}A(\bm{u})-S\|\le c_K\|\bm{u}\|_\infty$. On the segment in \eqref{eq:bregman},
+$\|\bm{a}+s\bm{h}\|_\infty\le M/T$. Hence
+\[
+\KL{\pT}{\qT}=\tfrac12\,\bm{h}^{\top}S\bm{h}+R,\qquad |R|\le\tfrac12 c_K\frac{M}{T}\,\|\bm{h}\|_2^{2}.
+\]
+Now $\bm{h}^{\top}S\bm{h}=\|\bm{h}-\bar h\one\|_2^{2}/K$ and $\bm{h}-\bar h\one=(\tilde{\zs}-\tilde{\vt})/T$, while
+$\|\bm{h}\|_2^{2}\le 4KM^{2}/T^{2}$. Multiplying by $T^{2}$,
+\[
+T^{2}\KL{\pT}{\qT}=\frac{\|\tilde{\zs}-\tilde{\vt}\|_2^{2}}{2K}+O\!\Big(\frac{M^{3}}{T}\Big).
+\]
+For the gradient, $\softmax(\bm{u})=\one/K+S\bm{u}+\bm{\rho}(\bm{u})$ with
+$\|\bm{\rho}(\bm{u})\|\le c'_K\|\bm{u}\|_\infty^{2}$, again because the second derivative of $\softmax$ is
+bounded. Therefore $T(\qT-\pT)=T\,S(\zs-\vt)/T+T\big(\bm{\rho}(\bm{c})-\bm{\rho}(\bm{a})\big)
+=(\tilde{\zs}-\tilde{\vt})/K+O(M^{2}/T)$, using $S\bm{d}=(\bm{d}-\bar d\one)/K$. Dividing by $T^{2}$ gives the
+no-$T^{2}$ statement. Finally, the Hessian of $T^{2}\KL{\pT}{\qT}$ in $\zs$ is
+$T^{2}\cdot T^{-2}\nabla^{2}A(\zs/T)=\operatorname{diag}(\qT)-\qT{\qT}^{\top}$, which tends to $S$ because
+$\qT\to\one/K$. \qed
+
+\section{Additional Results and Reproduction Details}\label{app:extra}
+
+\begin{table}[H]
+\centering\small
+\caption{Synthetic example: $\E_{\bm{x}}\KL{\pstar}{q}$ for three sample sizes, and accuracy, NLL and
+ECE at $n=1000$ (means over 50 repetitions). Bayes: accuracy $82.8\%$ on this test set, NLL $0.433$,
+ECE $0.4\%$. Values below $10^{-7}$ are the ridge penalty's residual.}
+\label{tab:synthetic}
+\begin{tabular}{llcccccc}
+\toprule
+& & \multicolumn{3}{c}{$\E_{\bm{x}}\KL{\pstar}{q}$} & \multicolumn{3}{c}{$n=1000$} \\
+\cmidrule(lr){3-5}\cmidrule(lr){6-8}
+Teacher & Setting & $n=30$ & $n=100$ & $n=1000$ & Acc.\ (\%) & NLL & ECE (\%) \\
+\midrule
+--             & $\alpha=0$ (labels only)  & 0.853   & 0.0520  & 0.00298 & 82.68 & 0.436 & 0.63 \\
+Oracle         & $\alpha=0.5$, $T=1$      & 0.0336  & 0.00712 & 0.00073 & 82.76 & 0.433 & 0.50 \\
+Oracle         & $\alpha=0.5$, $T=4$      & 0.00710 & 0.00178 & 0.00020 & 82.77 & 0.433 & 0.41 \\
+Oracle         & $\alpha=1$, $T=1$ or $4$ & $<10^{-7}$ & $<10^{-7}$ & $<10^{-7}$ & 82.80 & 0.433 & 0.40 \\
+Over-confident & $\alpha=0.5$, $T=1$      & 0.147   & 0.0319  & 0.0138  & 82.76 & 0.446 & 3.55 \\
+Over-confident & $\alpha=0.5$, $T=4$      & 0.105   & 0.0957  & 0.0948  & 82.77 & 0.525 & 8.19 \\
+Over-confident & $\alpha=1$, $T=1$        & 0.108   & 0.109   & 0.109   & 82.80 & 0.538 & 8.57 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{figures/fmnist_reliability.pdf}
+\caption{Reliability diagrams on the test set (15 equal-width bins, three seeds pooled; bins with fewer
+than 20 images are not drawn). Bars above the dashed diagonal indicate under-confidence.}
+\label{fig:reliability}
+\end{figure}
+
+\begin{table}[H]
+\centering\small
+\caption{Test images grouped by the same-seed teacher (confident: top probability $\ge0.9$). Share is
+the fraction of test images; accuracy and NLL are for the label-only student and the selected KD
+student, averaged over seeds.}
+\label{tab:groups}
+\begin{tabular}{lccccc}
+\toprule
+& & \multicolumn{2}{c}{Accuracy (\%)} & \multicolumn{2}{c}{NLL} \\
+\cmidrule(lr){3-4}\cmidrule(lr){5-6}
+Teacher on the image & Share (\%) & Labels only & KD selected & Labels only & KD selected \\
+\midrule
+Right, confident     & 71.6 & 95.0 & 95.4 & 0.216 & 0.197 \\
+Right, unconfident   & 18.5 & 60.4 & 60.1 & 0.985 & 0.968 \\
+Wrong, confident     & 1.1  & 12.2 & 7.3  & 2.70  & 2.95 \\
+Wrong, unconfident   & 8.9  & 27.7 & 24.3 & 1.87  & 1.93 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[H]
+\centering\small
+\caption{Validation results (6{,}000 images), mean $\pm$ standard deviation over three seeds. These are the
+numbers used for selection.}
+\begin{tabular}{lccc}
+\toprule
+Model & Accuracy (\%) & NLL & ECE (\%) \\
+\midrule
+Teacher                              & $91.29\pm0.05$ & $0.2365\pm0.0042$ & $1.07\pm0.24$ \\
+Student, labels only                 & $82.74\pm0.18$ & $0.4856\pm0.0119$ & $3.40\pm0.65$ \\
+Label smoothing, $\varepsilon=0.1$   & $82.56\pm0.17$ & $0.5795\pm0.0115$ & $12.49\pm1.02$ \\
+KD $T=1$, $\alpha=0.5$               & $82.73\pm0.24$ & $0.4759\pm0.0056$ & $2.80\pm0.55$ \\
+KD $T=2$, $\alpha=0.5$               & $82.19\pm1.06$ & $0.4890\pm0.0257$ & $1.89\pm0.42$ \\
+KD $T=4$, $\alpha=0.5$               & $81.44\pm0.24$ & $0.5135\pm0.0087$ & $2.79\pm0.18$ \\
+KD $T=8$, $\alpha=0.5$               & $80.85\pm0.60$ & $0.5189\pm0.0032$ & $2.62\pm0.50$ \\
+KD $T=4$, $\alpha=0.5$, no $T^{2}$   & $82.38\pm0.69$ & $0.4882\pm0.0161$ & $1.50\pm0.23$ \\
+KD $T=1$, $\alpha=0.25$              & $82.81\pm0.17$ & $0.4761\pm0.0082$ & $2.94\pm0.51$ \\
+KD $T=1$, $\alpha=0.75$              & $82.70\pm0.23$ & $0.4747\pm0.0028$ & $2.54\pm0.34$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Code.} {\raggedright The project source code, experiment outputs, and reproduction instructions are available
+at code commit \href{https://github.com/MideasternM/AISC5020-Project/tree/3d435f7811b0b04dc2f201eecad95fbeb0516fd3}{\texttt{3d435f7811b0}}.
+The model and distillation-training structure was informed by the official
+\href{https://github.com/pytorch/tutorials/blob/5277794075fd393cf24f139ac978f96bc06b5aa3/beginner_source/knowledge_distillation_tutorial.py}{PyTorch knowledge-distillation tutorial}
+at commit \texttt{5277794075fd393cf24f139ac978f96bc06b5aa3}. The data-loading and command-line structure was
+informed by the official \href{https://github.com/pytorch/examples/blob/acc295dc7b90714f1bf47f06004fc19a7fe235c4/mnist/main.py}{PyTorch MNIST example}
+at commit \texttt{acc295dc7b90714f1bf47f06004fc19a7fe235c4}. We adapted the referenced structures to
+Fashion-MNIST, changed network widths and classifiers, and added a fixed stratified split, training-only
+normalization, validation-NLL checkpoint selection, multiple seeds, and teacher-logit caching. The
+distillation loss, label smoothing, ECE, gradient checks, and synthetic experiment were implemented for
+this project. Training used Python 3.12 and PyTorch 2.5.1 on CPU; test evaluation and analysis used
+Python 3.13 and PyTorch 2.15.\par}
+
+\end{document}
